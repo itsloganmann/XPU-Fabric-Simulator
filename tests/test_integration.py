@@ -2,8 +2,9 @@
 
 import json
 
+import pytest
+
 from simulator.congestion import check_ecn, dcqcn_adjust
-from simulator.engine import EventLoop
 from simulator.gpu import GPU
 from simulator.metrics import MetricsCollector
 from simulator.routing import dlb_route, ecmp_route
@@ -61,6 +62,7 @@ def _run_small_simulation(routing_mode="ecmp", workload="all_to_all", ticks=50):
             flow.packets_sent += 1
             metrics.total_packets_sent += 1
 
+        # PFC is disabled in this fixture. Both "OK" and "DROP" are truthy.
         for flow, pkt in packets_this_tick:
             if pkt.src_leaf == pkt.dst_leaf:
                 flow.record_latency(1.0)
@@ -78,7 +80,7 @@ def _run_small_simulation(routing_mode="ecmp", workload="all_to_all", ticks=50):
             spine = spines[spine_idx]
             uplink_port = gpus_per_leaf + spine_idx
 
-            if not src_leaf.enqueue(uplink_port, pkt):
+            if src_leaf.enqueue(uplink_port, pkt) == "DROP":
                 metrics.total_packets_dropped += 1
                 continue
 
@@ -86,13 +88,13 @@ def _run_small_simulation(routing_mode="ecmp", workload="all_to_all", ticks=50):
                 pkt.ecn_marked = True
                 metrics.total_ecn_marks += 1
 
-            if not spine.enqueue(pkt.src_leaf, pkt):
+            if spine.enqueue(pkt.src_leaf, pkt) == "DROP":
                 metrics.total_packets_dropped += 1
                 src_leaf.dequeue(uplink_port)
                 continue
 
             dst_leaf = leaves[pkt.dst_leaf]
-            if not dst_leaf.enqueue(spine_idx, pkt):
+            if dst_leaf.enqueue(spine_idx, pkt) == "DROP":
                 metrics.total_packets_dropped += 1
                 src_leaf.dequeue(uplink_port)
                 spine.dequeue(pkt.src_leaf)
@@ -139,6 +141,18 @@ def test_simulation_produces_valid_json():
     assert "total_packets_dropped" in data
     assert "switches" in data
     assert data["total_packets_sent"] > 0
+
+
+@pytest.mark.parametrize("routing_mode", ["ecmp", "dlb"])
+def test_overflow_is_counted_as_a_drop_not_a_delivery(routing_mode):
+    """The all-to-all workload outpaces the two-packet drain per port."""
+    metrics, switches = _run_small_simulation(routing_mode=routing_mode)
+    drops = sum(sw.total_drops for sw in switches)
+    delivered = sum(len(samples) for samples in metrics.flow_latencies.values())
+
+    assert drops > 0
+    assert metrics.total_packets_dropped == drops
+    assert delivered + drops == metrics.total_packets_sent
 
 
 def test_simulation_records_latencies():
